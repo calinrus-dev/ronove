@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Run one lane worker, log its stream to disk, renew its lease, and classify usage limits.
+
+Usage:
+  lane-run --node ID claude --model opus --effort high < PROMPT.md
+  lane-run --node ID codex --model gpt-5 --effort high < PROMPT.md
+  lane-run --log .ronove/lanes/check.log exec make test
+
+With --node, the node must be RUNNING (`ronove queue claim`). lane-run records pid, session,
+and log path in QUEUE.json, renews the lease while the worker runs, and returns the node to
+READY without spending an attempt when the client hits a typed usage limit.
+
+Exit codes: worker exit code, 75 for QUOTA_HIT (usage limit), or 127 when binary is missing.
+A worker returning 75 for a non-quota reason is normalized to 1.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from core import cli as rcli  # noqa: E402
+from core import config as rconfig  # noqa: E402
+from core import health as rhealth  # noqa: E402
+
+QUOTA_HIT = 75
+PROFILES = {
+    "claude": ["claude", "-p", "--output-format", "stream-json", "--verbose"],
+    "codex": ["codex", "exec", "--json"],
+    "exec": [],
+}
+
+
+class Events:
+    """Parse typed worker JSON events for session id, failure state, and usage-limit hits."""
+
+    def __init__(self) -> None:
+        self.session_id = ""
+        self.failed = False
+        self.limit = False
+        self.resets_at = ""
+
+    def feed(self, line: bytes) -> None:
+        if not line.startswith(b"{"):
+            return
+        try:
+            event: dict[str, Any] = json.loads(line)
+        except ValueError:
+            return
+        kind = event.get("type")
+        self.session_id = self.session_id or str(event.get("session_id") or event.get("thread_id") or "")
+        if kind == "rate_limit_event":
+            info = event.get("rate_limit_info") or {}
+            if info.get("status") == "rejected":
+                self.limit = True
+                self.resets_at = rhealth.iso_utc(info.get("resetsAt")) or self.resets_at
+        elif kind == "assistant":
+            self.limit = self.limit or event.get("error") == "rate_limit"
+        elif kind == "result":
+            self.failed = bool(event.get("is_error"))
+            self.limit = self.limit or (self.failed and event.get("api_error_status") == 429)
+        elif kind in ("turn.failed", "error"):
+            error = event["error"] if isinstance(event.get("error"), dict) else event
+            self.failed = self.failed or kind == "turn.failed"
+            self.limit = self.limit or error.get("codexErrorInfo") == "usageLimitExceeded" or bool(
+                re.search(r"usage limit", str(error.get("message")), re.IGNORECASE)
+            )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--node", default="", help="queue node id this lane works on")
+    ap.add_argument("--repo", type=Path, default=None, help="tower repository (default: current checkout)")
+    ap.add_argument("--log", type=Path, default=None, help="log path (default: <control_dir>/lanes/)")
+    ap.add_argument("--ttl", type=float, default=60, metavar="MIN", help="lease TTL kept ahead of worker (default: 60)")
+    ap.add_argument("--json", action="store_true", help="emit result as one JSON line")
+    ap.add_argument("profile", choices=PROFILES)
+    ap.add_argument("args", nargs=argparse.REMAINDER, metavar="ARGS")
+    args = ap.parse_args()
+    if args.profile == "exec" and not args.args:
+        ap.error("exec needs a command")
+
+    deps = rcli.default_deps()
+    cfg = rconfig.resolve(repo=args.repo, gh_repo="", config=None, read_text=deps.read_text, run=deps.run, env=dict(os.environ))
+    if cfg.source == "missing" and (args.node or args.log is None):
+        print(f"LANE_REJECTED TOWER_CONFIG_MISSING: no tower found from {cfg.repo}; pass --repo or run ronove init", file=sys.stderr)
+        return 1
+    started = time.monotonic()
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", args.node or args.profile)
+    log_path = (args.log or cfg.control_dir / "lanes" / f"{name}-{deps.now():%Y%m%dT%H%M%SZ}.log").absolute()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    ronove_bin = str(ROOT / "bin" / "ronove")
+
+    def queue(action: str, *words: str) -> bool:
+        if not args.node:
+            return True
+        done = subprocess.run(
+            [ronove_bin, "queue", action, args.node, *words, "--repo", str(cfg.repo)],
+            capture_output=True, text=True, timeout=60,
+        )
+        if done.returncode != 0:
+            print(f"lane-run: {(done.stdout or done.stderr).strip()}", file=sys.stderr)
+        return done.returncode == 0
+
+    def renew(*words: str) -> bool:
+        return queue("renew", "--ttl", str(args.ttl), *words)
+
+    if not renew("--log-path", str(log_path)):
+        print(f"LANE_REJECTED {args.node}: claim the node before starting its lane", file=sys.stderr)
+        return 1
+
+    events = Events()
+    log = log_path.open("ab")
+    try:
+        worker = subprocess.Popen(PROFILES[args.profile] + args.args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except OSError as exc:
+        log.write(f"lane-run: {exc}\n".encode("utf-8", errors="replace"))
+        log.close()
+        renew("--lane-rc", "127")
+        res = {
+            "verdict": "LANE_FAILED", "rc": 127, "node": args.node, "error": str(exc),
+            "duration_s": int(time.monotonic() - started), "log_path": str(log_path),
+        }
+        print(json.dumps(res) if args.json else f"LANE_FAILED rc=127 node={args.node or 'none'} error={exc} log_path={log_path}")
+        return 127
+
+    def copy_output() -> None:
+        for line in worker.stdout:  # type: ignore[union-attr]
+            log.write(line)
+            log.flush()
+            events.feed(line)
+
+    reader = threading.Thread(target=copy_output, daemon=True)
+    reader.start()
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, lambda *_: worker.terminate())
+    if not args.json:
+        print(f"LANE_STARTED pid={worker.pid} node={args.node or 'none'} log={log_path}", flush=True)
+    renew("--pid", str(worker.pid))
+
+    known_session, renewed = "", time.monotonic()
+    while True:
+        try:
+            rc = worker.wait(timeout=2)
+            break
+        except subprocess.TimeoutExpired:
+            due = time.monotonic() - renewed > args.ttl * 60 / 3
+            if due or events.session_id != known_session:
+                known_session, renewed = events.session_id, time.monotonic()
+                renew("--session-id", known_session)
+    reader.join(timeout=2)
+
+    rc = 128 - rc if rc < 0 else rc
+    if events.limit and (rc or events.failed):
+        verdict, rc = "QUOTA_HIT", QUOTA_HIT
+        if args.profile == "codex" and not events.resets_at:
+            events.resets_at = rhealth.codex_session(deps.host.home, events.session_id).get("resets_at", "")
+        renew("--session-id", events.session_id)
+        queue("fail", "--quota", "--reason", f"{args.profile} usage limit", *(["--not-before", events.resets_at] if events.resets_at else []))
+    else:
+        rc = 1 if rc == QUOTA_HIT or (events.failed and not rc) else rc
+        verdict = "LANE_FAILED" if rc else "LANE_DONE"
+        renew("--session-id", events.session_id, "--lane-rc", str(rc))
+    res = {
+        "verdict": verdict, "rc": rc, "node": args.node, "pid": worker.pid, "session_id": events.session_id,
+        "resets_at": events.resets_at, "duration_s": int(time.monotonic() - started), "log_path": str(log_path),
+    }
+    print(json.dumps(res) if args.json else " ".join([verdict, *(f"{k}={v}" for k, v in res.items() if k != "verdict" and v != "")]))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

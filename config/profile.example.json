@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "owner": {
+    "name": "",
+    "chat_language": "en",
+    "public_language": "en"
+  },
+  "machine": {
+    "os": "linux",
+    "ram_gib": 16,
+    "heavy_run_min_mib": 2048,
+    "max_heavy_builds": 1,
+    "max_local_lanes": 2
+  },
+  "clients": {
+    "claude_code": true,
+    "codex": false,
+    "antigravity": false
+  },
+  "model_tiers": {
+    "low": { "client": "claude", "model": "haiku", "effort": "low" },
+    "medium": { "client": "claude", "model": "sonnet", "effort": "medium" },
+    "high": { "client": "claude", "model": "opus", "effort": "high" },
+    "max": { "client": "claude", "model": "opus", "effort": "max" }
+  },
+  "relay": {
+    "compaction_threshold": 2,
+    "context_window": 512000,
+    "drain_pct": 85,
+    "required_pct": 90
+  },
+  "autonomy": {
+    "standing_approval_repos": [],
+    "always_ask": [
+      "third-party repositories",
+      "external messages or posts",
+      "releases and tags",
+      "security advisory publication",
+      "spending money",
+      "permanent deletion without backup"
+    ]
+  },
+  "voice": {
+    "plain_ascii": true,
+    "ai_pr_disclosure": "exact-model"
+  }
+}

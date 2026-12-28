@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.ronove/
+config/profile.json
+.DS_Store
+*.tmp
+*.log

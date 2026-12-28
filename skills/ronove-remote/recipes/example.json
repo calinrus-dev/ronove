@@ -1,0 +1,36 @@
+{
+  "repo": "https://github.com/OWNER/REPO.git",
+  "setup": [
+    "python3 -m venv .venv",
+    ".venv/bin/pip install -r requirements.txt"
+  ],
+  "prepare": "",
+  "env": {
+    "PATH": ".venv/bin:$PATH"
+  },
+  "drop": [
+    ".pytest_cache",
+    "dist"
+  ],
+  "deny": [
+    "BEGIN [A-Z ]+PRIVATE KEY",
+    "ghp_[A-Za-z0-9_]{16,}"
+  ],
+  "jobs": {
+    "unit": {
+      "cmd": "pytest -q",
+      "mem": 2,
+      "cpu": 2,
+      "limit": 15
+    },
+    "lint": {
+      "cmd": "ruff check .",
+      "mem": 1,
+      "cpu": 1,
+      "limit": 10
+    }
+  },
+  "sets": {
+    "ci": ["lint", "unit"]
+  }
+}

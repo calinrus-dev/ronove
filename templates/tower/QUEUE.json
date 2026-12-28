@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-01-01T00:00:00Z",
+  "nodes": [],
+  "example_node": {
+    "id": "core:short-name",
+    "title": "Observable result this lane delivers",
+    "kind": "task",
+    "release": "v0.1.0",
+    "epic": "core",
+    "priority": 10,
+    "effort": "medium",
+    "hardware": "local",
+    "loc_cap": 600,
+    "depends_on": [],
+    "paths": [
+      "src/module",
+      "tests/test_module.py"
+    ],
+    "capability": "module.feature",
+    "consumer": "src/module/entry.py:run",
+    "exit_oracle": "tests/test_module.py fails on base and passes after change",
+    "oracle_fails_on_base": true,
+    "status": "PROPOSED",
+    "superseded_by": null,
+    "owner_lane": null,
+    "lease_until": null,
+    "pr": null,
+    "attempts": 0,
+    "max_attempts": 2,
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}

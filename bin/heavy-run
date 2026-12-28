@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Run one heavy build or full test suite at a time on this machine.
+#
+# Usage: heavy-run [--lock PATH] [--min-mib N] [--force] [--] COMMAND [ARG...]
+#
+# Waits for the kernel flock, checks MemAvailable, and runs COMMAND with its exit code.
+# The lock stays held until COMMAND and all child/daemon processes exit; `ronove doctor`
+# flags a lingering holder as LOCK_STALE. While active, LOCK.meta records pid, started_at,
+# cwd, and cmd.
+#
+# HEAVY_BUILD_LOCK    lock file (default: ~/.cache/ronove/heavy-build.lock)
+# HEAVY_RUN_MIN_MIB   MemAvailable needed to start, in MiB (default: 2048; --force skips it)
+#
+# Exit codes: exit code of COMMAND, 2 for usage error, 69 for low memory.
+set -euo pipefail
+
+main() {
+  lock="${HEAVY_BUILD_LOCK:-$HOME/.cache/ronove/heavy-build.lock}"
+  min_mib="${HEAVY_RUN_MIN_MIB:-2048}"
+  meminfo="${HEAVY_RUN_MEMINFO:-/proc/meminfo}"
+  force=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --lock) lock="${2:?heavy-run: --lock needs a path}"; shift 2 ;;
+      --min-mib) min_mib="${2:?heavy-run: --min-mib needs MiB}"; shift 2 ;;
+      --force) force=1; shift ;;
+      -h|--help) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 0 ;;
+      --) shift; break ;;
+      -*) echo "heavy-run: unknown option $1" >&2; exit 2 ;;
+      *) break ;;
+    esac
+  done
+  if [ "$#" -eq 0 ]; then
+    echo "usage: heavy-run [--lock PATH] [--min-mib N] [--force] [--] COMMAND [ARG...]" >&2
+    exit 2
+  fi
+
+  # Re-entrancy guard: nested heavy-run calls inside a build script must not deadlock.
+  if [ "${HEAVY_RUN_HELD:-}" = "$lock" ]; then
+    exec "$@"
+  fi
+
+  mkdir -p "$(dirname "$lock")"
+  meta="$lock.meta"
+  exec 9>>"$lock"
+  if ! flock -n 9; then
+    echo "heavy-run: waiting for $lock" >&2
+    sed 's/^/heavy-run:   /' "$meta" >&2 2>/dev/null || true
+    flock 9
+  fi
+
+  # Check memory only after acquiring the lock so the previous build has released its RAM.
+  if [ -r "$meminfo" ]; then
+    available_mib="$(awk '/^MemAvailable:/ {print int($2 / 1024)}' "$meminfo")"
+    if [ -n "$available_mib" ] && [ "$available_mib" -lt "$min_mib" ]; then
+      echo "heavy-run: MEM_LOW available=${available_mib}MiB needed=${min_mib}MiB" >&2
+      if [ "$force" -eq 0 ]; then
+        echo "heavy-run: free memory and retry, or pass --force" >&2
+        exit 69
+      fi
+    fi
+  fi
+
+  trap 'rm -f "$meta"' EXIT
+  (
+    umask 077
+    printf 'pid=%s\nstarted_at=%s\ncwd=%q\ncmd=%s\n' \
+      "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PWD" "$(printf '%q ' "$@")" > "$meta"
+  )
+
+  HEAVY_RUN_HELD="$lock" "$@" <&0 &
+  child=$!
+  trap 'kill -TERM "$child" 2>/dev/null || true' TERM INT HUP
+  rc=0
+  wait "$child" || rc=$?
+  while kill -0 "$child" 2>/dev/null; do
+    rc=0
+    wait "$child" || rc=$?
+  done
+  exit "$rc"
+}
+
+main "$@"

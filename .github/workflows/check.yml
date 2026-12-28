@@ -1,0 +1,97 @@
+name: Verify Ronove
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Shell syntax
+        shell: bash
+        run: |
+          bash -n install.sh
+          bash -n bin/ronove
+          bash -n bin/heavy-run
+          bash -n bin/wt-run
+          bash -n config/claude/print-cloud-setup.sh
+          bash config/claude/print-cloud-setup.sh | bash -n
+
+      - name: Unit and hygiene tests (offline)
+        shell: bash
+        run: |
+          python3 -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Isolated install, backup rotation, and CLI smoke test
+        shell: bash
+        run: |
+          export RONOVE_HOME="$(mktemp -d)"
+          backups="$RONOVE_HOME/.local/share/ronove/backups"
+          mkdir -p "$backups"/2026010{1..7}-000000-1 "$backups/manual-keep"
+          mkdir -p "$RONOVE_HOME/.claude"
+          echo '{"language": "french", "attribution": {"commit": "Co-Authored-By: Test"}}' > "$RONOVE_HOME/.claude/settings.json"
+          bash install.sh
+          bash install.sh
+          test "$(ls "$backups" | wc -l)" = 6
+          test -d "$backups/manual-keep"
+          python3 - <<'PY'
+          import json, os, pathlib
+          home = pathlib.Path(os.environ["RONOVE_HOME"])
+          for tool in ("ronove", "heavy-run", "lane-run", "wt-run"):
+              link = home / ".local/bin" / tool
+              assert link.is_symlink(), link
+              assert os.readlink(link) == str(home / ".local/share/ronove/runtime/bin" / tool)
+          claude = json.loads((home / ".claude/settings.json").read_text())
+          assert claude["language"] == "french"
+          assert claude["attribution"] == {"commit": "", "pr": "", "sessionUrl": False}
+          for path in (".codex/AGENTS.md", ".claude/CLAUDE.md", ".gemini/GEMINI.md"):
+              assert (home / path).is_file()
+              assert (home / path).with_name("VOICE.md").is_file()
+          for skill in ("ronove-setup", "ronove-orchestrate", "ronove-review", "ronove-remote"):
+              assert (home / ".agents/skills" / skill / "SKILL.md").is_file()
+          PY
+          export HOME="$RONOVE_HOME" PATH="$RONOVE_HOME/.local/bin:$PATH"
+          work="$(mktemp -d)"
+          cd "$work"
+          ronove doctor --offline
+          ronove doctor --list
+          ronove gc --dry-run
+          heavy-run lane-run --log lane.log exec true
+          if ronove merge 1; then echo "merge must not guess a repo" >&2; exit 1; fi
+          git init -q demo && cd demo
+          git config user.email "test@example.com"
+          git config user.name "Test"
+          echo "hi" > README.md && git add README.md && git commit -q -m "init"
+          ronove init
+          ronove claim-lease --bootstrap --owner-id ci-test
+          ronove handoff --offline --prompt --goal "verify ci" > /dev/null
+          ronove doctor --offline
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: PowerShell install and repeat
+        shell: pwsh
+        run: |
+          $env:RONOVE_HOME = Join-Path $env:RUNNER_TEMP 'ronove-win-home'
+          New-Item -ItemType Directory -Force -Path $env:RONOVE_HOME | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+          foreach ($rel in @('.codex\AGENTS.md', '.claude\CLAUDE.md', '.gemini\GEMINI.md', '.claude\VOICE.md', '.local\bin\ronove.cmd')) {
+            if (-not (Test-Path (Join-Path $env:RONOVE_HOME $rel))) { throw "Missing $rel" }
+          }
+          foreach ($skill in @('ronove-setup', 'ronove-orchestrate', 'ronove-review', 'ronove-remote')) {
+            if (-not (Test-Path (Join-Path $env:RONOVE_HOME ".agents\skills\$skill\SKILL.md"))) { throw "Missing skill $skill" }
+          }

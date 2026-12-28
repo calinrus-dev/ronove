@@ -1,0 +1,16 @@
+{
+  "repo_name": "<REPO_NAME>",
+  "gh_repo": "<OWNER>/<REPO_NAME>",
+  "profile": "local",
+  "lock_path": "~/.cache/ronove/heavy-build.lock",
+  "mirror_dir": "~/.local/share/ronove/mirrors/<REPO_NAME>",
+  "max_local_lanes": 2,
+  "default_loc_cap": 600,
+  "context_window": 512000,
+  "product_ignore_prefixes": [
+    ".github/",
+    ".ronove/",
+    "build/",
+    "dist/"
+  ]
+}

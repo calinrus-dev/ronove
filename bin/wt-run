@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Universal git linked-worktree helper for isolated agent lanes.
+#
+# Usage:
+#   wt-run list
+#   wt-run create BRANCH [BASE] [DIR]   (creates sibling worktree and prints its path)
+#   wt-run remove PATH                  (refuses if uncommitted changes exist)
+#   wt-run exec PATH -- COMMAND [ARG..] (runs COMMAND inside worktree PATH)
+set -euo pipefail
+
+cmd="${1:-}"
+case "$cmd" in
+  list)
+    git worktree list
+    ;;
+  create)
+    branch="${2:?usage: wt-run create BRANCH [BASE] [DIR]}"
+    base="${3:-HEAD}"
+    top="$(git rev-parse --show-toplevel)"
+    slug="$(printf '%s' "$branch" | tr '/ ' '--' | tr -cd 'A-Za-z0-9._-')"
+    target="${4:-$(dirname "$top")/$(basename "$top")-wt-$slug}"
+    if git show-ref --verify --quiet "refs/heads/$branch"; then
+      git worktree add -q "$target" "$branch" >&2
+    else
+      git worktree add -q -b "$branch" "$target" "$base" >&2
+    fi
+    printf '%s\n' "$target"
+    ;;
+  remove)
+    target="${2:?usage: wt-run remove PATH}"
+    if [ -n "$(git -C "$target" status --porcelain)" ]; then
+      echo "wt-run: refusing to remove dirty worktree $target" >&2
+      exit 1
+    fi
+    git worktree remove "$target"
+    ;;
+  exec)
+    target="${2:?usage: wt-run exec PATH -- COMMAND [ARG...]}"
+    shift 2
+    if [ "${1:-}" = "--" ]; then shift; fi
+    if [ "$#" -eq 0 ]; then
+      echo "wt-run: missing command after worktree path" >&2
+      exit 2
+    fi
+    cd "$target"
+    exec "$@"
+    ;;
+  -h|--help|"")
+    sed -n '2,8s/^# \{0,1\}//p' "$0"
+    [ -n "$cmd" ] || exit 2
+    ;;
+  *)
+    echo "wt-run: unknown subcommand $cmd (use list, create, remove, exec)" >&2
+    exit 2
+    ;;
+esac
